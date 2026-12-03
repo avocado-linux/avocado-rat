@@ -71,6 +71,11 @@ enum Commands {
     },
 }
 
+/// Optional request fields this rat understands, reported by `capabilities`.
+/// Rats older than this command answer `unknown command`. Every released rat
+/// (0.1.0 on) already accepts `peer.preshared_key`.
+const FEATURES: &[&str] = &["preshared_key"];
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -262,6 +267,13 @@ async fn dispatch_command(
                 None => json!({"ok": false, "error": "tunnel not found"}),
             }
         }
+        "capabilities" => json!({
+            "ok": true,
+            "data": {
+                "version": env!("CARGO_PKG_VERSION"),
+                "features": FEATURES,
+            }
+        }),
         "find_port" => {
             let lo = request["lo"].as_u64().unwrap_or(49_152) as u16;
             let hi = request["hi"].as_u64().unwrap_or(65_535) as u16;
@@ -381,6 +393,21 @@ mod tests {
             config::TimerConfig::default(),
             std::env::temp_dir(),
         )
+    }
+
+    #[tokio::test]
+    async fn capabilities_lists_psk() {
+        let wg = MockWg::default();
+        let mut m = manager(&wg);
+        let resp = dispatch_command(&mut m, &json!({"command": "capabilities"})).await;
+        assert_eq!(resp["ok"], true);
+        assert_eq!(resp["data"]["version"], env!("CARGO_PKG_VERSION"));
+        assert!(
+            resp["data"]["features"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("preshared_key"))
+        );
     }
 
     #[tokio::test]
