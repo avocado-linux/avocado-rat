@@ -219,6 +219,9 @@ async fn dispatch_command(
                 Ok(v) => v,
                 Err(e) => return json!({"ok": false, "error": format!("invalid peer: {e}")}),
             };
+            if let Err(e) = interface.validate() {
+                return json!({"ok": false, "error": format!("invalid interface: {e}")});
+            }
             if let Err(e) = peer.validate() {
                 return json!({"ok": false, "error": format!("invalid peer: {e}")});
             }

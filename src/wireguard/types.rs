@@ -72,15 +72,63 @@ impl std::fmt::Debug for Peer {
     }
 }
 
-impl Peer {
-    /// Check fields that are written verbatim into the wg-quick config.
-    /// Error messages never include the key itself.
+impl Interface {
+    /// Check fields that are written verbatim into the wg-quick config (which
+    /// wg-quick runs as root) or used as a path. Errors never echo a value.
     pub fn validate(&self) -> Result<()> {
-        if self.preshared_key.as_deref().is_some_and(|k| !is_wg_key(k)) {
-            bail!("preshared_key must be a base64-encoded 32-byte key");
+        if !is_iface_name(&self.id) {
+            bail!("interface id must be 1-15 chars of [A-Za-z0-9_=+.-]");
+        }
+        if !is_wg_key(&self.private_key) {
+            bail!("private_key must be a base64-encoded 32-byte key");
+        }
+        check_line("address", &self.address)?;
+        check_line("table", &self.table)?;
+        for d in &self.dns {
+            check_line("dns", d)?;
         }
         Ok(())
     }
+}
+
+impl Peer {
+    /// Check fields that are written verbatim into the wg-quick config (which
+    /// wg-quick runs as root). Errors never echo a value.
+    pub fn validate(&self) -> Result<()> {
+        if !is_wg_key(&self.public_key) {
+            bail!("public_key must be a base64-encoded 32-byte key");
+        }
+        if let Some(psk) = self.preshared_key.as_deref() {
+            // An all-zero PSK is WireGuard's "no PSK": refuse it rather than
+            // silently run without the protection the caller asked for.
+            if !is_wg_key(psk) || psk.bytes().take(43).all(|c| c == b'A') {
+                bail!("preshared_key must be a base64-encoded 32-byte key");
+            }
+        }
+        check_line("endpoint", &self.endpoint)?;
+        for ip in &self.allowed_ips {
+            check_line("allowed_ips", ip)?;
+        }
+        Ok(())
+    }
+}
+
+/// Reject characters that would start a new config line or a comment.
+fn check_line(field: &str, v: &str) -> Result<()> {
+    if v.contains(['\n', '\r', '#']) {
+        bail!("{field} contains a newline or '#'");
+    }
+    Ok(())
+}
+
+/// Linux interface name, as wg-quick requires: 1-15 of [A-Za-z0-9_=+.-].
+/// Also keeps the derived conf path inside the conf dir.
+fn is_iface_name(s: &str) -> bool {
+    (1..=15).contains(&s.len())
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_=+.-".contains(&c))
+        && s != "."
+        && s != ".."
 }
 
 /// True if `s` is the standard base64 encoding of exactly 32 bytes, the form
@@ -159,6 +207,49 @@ mod tests {
         let err = peer(Some(bad)).validate().unwrap_err().to_string();
         assert!(!err.contains("not-a-key"));
         assert!(peer(Some("")).validate().is_err());
+        let zero = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        assert!(peer(Some(zero)).validate().is_err());
+    }
+
+    #[test]
+    fn peer_rejects_config_injection() {
+        let mut p = peer(None);
+        p.endpoint = "1.2.3.4\n[Interface]\nPreUp = id".to_string();
+        assert!(p.validate().is_err());
+        let mut p = peer(None);
+        p.allowed_ips.push("10.0.0.0/8 # x".to_string());
+        assert!(p.validate().is_err());
+        let mut p = peer(None);
+        p.public_key = "PUB=".to_string();
+        assert!(p.validate().is_err());
+    }
+
+    #[test]
+    fn interface_validation() {
+        let ok = Interface {
+            id: "avocado0".to_string(),
+            address: "10.0.0.1/24".to_string(),
+            listen_port: 0,
+            table: "auto".to_string(),
+            private_key: PSK.to_string(),
+            dns: vec!["1.1.1.1".to_string()],
+        };
+        assert!(ok.validate().is_ok());
+        for id in ["", "..", "../etc/x", "a/b", "sixteen-chars-xx", "a b"] {
+            let mut i = ok.clone();
+            i.id = id.to_string();
+            assert!(i.validate().is_err(), "{id:?}");
+        }
+        let mut i = ok.clone();
+        i.address = "10.0.0.1/24\nPostUp = id".to_string();
+        assert!(i.validate().is_err());
+        let mut i = ok.clone();
+        i.dns = vec!["1.1.1.1\r".to_string()];
+        assert!(i.validate().is_err());
+        let mut i = ok;
+        i.private_key = "KEY=".to_string();
+        let err = i.validate().unwrap_err().to_string();
+        assert!(!err.contains("KEY="));
     }
 
     #[test]
