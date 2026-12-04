@@ -219,6 +219,10 @@ async fn dispatch_command(
                 Ok(v) => v,
                 Err(e) => return json!({"ok": false, "error": format!("invalid peer: {e}")}),
             };
+            // The id is written into a "# ID = ..." config line: no line breaks.
+            if id.is_empty() || id.contains(['\n', '\r']) {
+                return json!({"ok": false, "error": "invalid 'id': empty or contains a newline"});
+            }
             if let Err(e) = interface.validate() {
                 return json!({"ok": false, "error": format!("invalid interface: {e}")});
             }
@@ -396,6 +400,20 @@ mod tests {
             config::TimerConfig::default(),
             std::env::temp_dir(),
         )
+    }
+
+    #[tokio::test]
+    async fn open_rejects_newline_in_tunnel_id() {
+        let wg = MockWg::default();
+        let mut m = manager(&wg);
+        for id in ["", "t1\n[Interface]\nPreUp = id", "t1\r"] {
+            let mut req = open_request(id, None);
+            req["interface"]["id"] = "avo0".into(); // only the tunnel id is bad
+            let resp = dispatch_command(&mut m, &req).await;
+            assert_eq!(resp["ok"], false, "{id:?}");
+            assert!(resp["error"].as_str().unwrap().contains("'id'"), "{resp}");
+        }
+        assert!(wg.0.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
