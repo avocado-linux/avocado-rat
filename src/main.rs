@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use serde_json::json;
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -70,6 +71,11 @@ enum Commands {
     },
 }
 
+/// Optional request fields this rat understands, reported by `capabilities`.
+/// Rats older than this command answer `unknown command`. Every released rat
+/// (0.1.0 on) already accepts `peer.preshared_key`.
+const FEATURES: &[&str] = &["preshared_key"];
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -129,6 +135,9 @@ async fn run_daemon(config: RatConfig) -> Result<()> {
     let conf_dir = config.conf_dir();
     std::fs::create_dir_all(&conf_dir)
         .with_context(|| format!("Failed to create conf dir: {}", conf_dir.display()))?;
+    // Tunnel configs hold private keys: owner-only.
+    std::fs::set_permissions(&conf_dir, std::fs::Permissions::from_mode(0o700))
+        .with_context(|| format!("Failed to restrict conf dir: {}", conf_dir.display()))?;
 
     let wg = DefaultWireGuard::new(conf_dir.clone());
     let mut manager = TunnelManager::new(Box::new(wg), config.timers.clone(), conf_dir);
@@ -210,6 +219,16 @@ async fn dispatch_command(
                 Ok(v) => v,
                 Err(e) => return json!({"ok": false, "error": format!("invalid peer: {e}")}),
             };
+            // The id is written into a "# ID = ..." config line: no line breaks.
+            if id.is_empty() || id.contains(['\n', '\r']) {
+                return json!({"ok": false, "error": "invalid 'id': empty or contains a newline"});
+            }
+            if let Err(e) = interface.validate() {
+                return json!({"ok": false, "error": format!("invalid interface: {e}")});
+            }
+            if let Err(e) = peer.validate() {
+                return json!({"ok": false, "error": format!("invalid peer: {e}")});
+            }
             let ttl_secs = request["ttl_secs"].as_u64().unwrap_or(0);
 
             match manager.open_tunnel(id, interface, peer, ttl_secs).await {
@@ -255,6 +274,13 @@ async fn dispatch_command(
                 None => json!({"ok": false, "error": "tunnel not found"}),
             }
         }
+        "capabilities" => json!({
+            "ok": true,
+            "data": {
+                "version": env!("CARGO_PKG_VERSION"),
+                "features": FEATURES,
+            }
+        }),
         "find_port" => {
             let lo = request["lo"].as_u64().unwrap_or(49_152) as u16;
             let hi = request["hi"].as_u64().unwrap_or(65_535) as u16;
@@ -296,4 +322,146 @@ async fn send_command(socket_path: &str, request: &serde_json::Value) -> Result<
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use wireguard::{Interface, PacketStats, Peer, WireGuard};
+
+    const PSK: &str = "jP8GoV6pR6m2tIM5VwBvEZ2Cj8EGr3Tpz4kH6Q9NJ1g=";
+
+    /// Records the peer each configure() call received.
+    #[derive(Clone, Default)]
+    struct MockWg(Arc<Mutex<Vec<Peer>>>);
+
+    impl WireGuard for MockWg {
+        fn configure(&self, _: &str, _: &Interface, peer: &Peer) -> Result<()> {
+            self.0.lock().unwrap().push(peer.clone());
+            Ok(())
+        }
+        fn bring_up(&self, _: &str, _: &Interface) -> Result<()> {
+            Ok(())
+        }
+        fn teardown(&self, _: &str, _: &Interface) -> Result<()> {
+            Ok(())
+        }
+        fn interface_exists(&self, _: &str) -> bool {
+            true
+        }
+        fn packet_stats(&self, _: &str) -> Result<PacketStats> {
+            Ok(PacketStats::default())
+        }
+        fn latest_handshake(&self, _: &str) -> Result<u64> {
+            Ok(0)
+        }
+        fn generate_key_pair(&self) -> Result<(String, String)> {
+            unimplemented!()
+        }
+    }
+
+    fn open_request(id: &str, psk: Option<&str>) -> serde_json::Value {
+        let mut peer = json!({
+            "allowed_ips": ["10.0.0.0/24"],
+            "endpoint": "1.2.3.4",
+            "endpoint_port": 51820,
+            "public_key": "xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=",
+        });
+        if let Some(psk) = psk {
+            peer["preshared_key"] = psk.into();
+        }
+        json!({
+            "command": "open",
+            "id": id,
+            "interface": {
+                "id": format!("avo-{id}"),
+                "address": "10.0.0.2/24",
+                "private_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            },
+            "peer": peer,
+            "ttl_secs": 60,
+        })
+    }
+
+    async fn configured_peers(wg: &MockWg, n: usize) -> Vec<Peer> {
+        for _ in 0..100 {
+            if wg.0.lock().unwrap().len() >= n {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        wg.0.lock().unwrap().clone()
+    }
+
+    fn manager(wg: &MockWg) -> TunnelManager {
+        TunnelManager::new(
+            Box::new(wg.clone()),
+            config::TimerConfig::default(),
+            std::env::temp_dir(),
+        )
+    }
+
+    #[tokio::test]
+    async fn open_rejects_newline_in_tunnel_id() {
+        let wg = MockWg::default();
+        let mut m = manager(&wg);
+        for id in ["", "t1\n[Interface]\nPreUp = id", "t1\r"] {
+            let mut req = open_request(id, None);
+            req["interface"]["id"] = "avo0".into(); // only the tunnel id is bad
+            let resp = dispatch_command(&mut m, &req).await;
+            assert_eq!(resp["ok"], false, "{id:?}");
+            assert!(resp["error"].as_str().unwrap().contains("'id'"), "{resp}");
+        }
+        assert!(wg.0.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn capabilities_lists_psk() {
+        let wg = MockWg::default();
+        let mut m = manager(&wg);
+        let resp = dispatch_command(&mut m, &json!({"command": "capabilities"})).await;
+        assert_eq!(resp["ok"], true);
+        assert_eq!(resp["data"]["version"], env!("CARGO_PKG_VERSION"));
+        assert!(
+            resp["data"]["features"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("preshared_key"))
+        );
+    }
+
+    #[tokio::test]
+    async fn open_without_psk_still_works() {
+        let wg = MockWg::default();
+        let mut m = manager(&wg);
+        let resp = dispatch_command(&mut m, &open_request("a", None)).await;
+        assert_eq!(resp["ok"], true, "{resp}");
+        let peers = configured_peers(&wg, 1).await;
+        assert!(peers[0].preshared_key.is_none());
+        m.close_tunnel("a").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn open_passes_psk_to_config() {
+        let wg = MockWg::default();
+        let mut m = manager(&wg);
+        let resp = dispatch_command(&mut m, &open_request("b", Some(PSK))).await;
+        assert_eq!(resp["ok"], true, "{resp}");
+        let peers = configured_peers(&wg, 1).await;
+        assert_eq!(peers[0].preshared_key.as_deref(), Some(PSK));
+        m.close_tunnel("b").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn open_rejects_bad_psk_without_echoing_it() {
+        let wg = MockWg::default();
+        let mut m = manager(&wg);
+        let bad = "secret\nPostUp = touch /tmp/x";
+        let resp = dispatch_command(&mut m, &open_request("c", Some(bad))).await;
+        assert_eq!(resp["ok"], false);
+        assert!(!resp.to_string().contains("secret"));
+        assert!(m.list_tunnels().await.is_empty());
+        assert!(wg.0.lock().unwrap().is_empty());
+    }
 }
